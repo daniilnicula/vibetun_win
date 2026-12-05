@@ -980,7 +980,8 @@ public sealed partial class CoreService : IDisposable
         // не успевает его удалить, и следующий старт падает с FATAL «adapter already exists»).
         if (TunCleanup.ConfigHasTun(configJson))
         {
-            var cleanupError = TunCleanup.PrepareForTun();
+            // PowerShell-очистка синхронная и может идти секунды — не держим ею UI-поток
+            var cleanupError = await Task.Run(() => TunCleanup.PrepareForTun());
             if (cleanupError is not null)
                 AppendLog(L.T("S0316") + cleanupError);
         }
@@ -1111,13 +1112,17 @@ public sealed partial class CoreService : IDisposable
         // остаться после Kill. На живом инстансе чистка лишь замедляла бы переключение.
         if (TunCleanup.ConfigHasTun(configJson) && !await LxdIsStartedAsync())
         {
-            var cleanupError = TunCleanup.PrepareForTun();
+            // PowerShell-очистка синхронная и может идти секунды — не держим ею UI-поток
+            var cleanupError = await Task.Run(() => TunCleanup.PrepareForTun());
             if (cleanupError is not null)
                 AppendLog(L.T("S0316") + cleanupError);
         }
 
         // Логи инстанса: в lxd stdout перехватывает демон, а не мы — пишем их в core.log
         // на уровне конфига и читаем файл в кольцо (иначе пропадают строки подключений).
+        // Ротация — только на неживом инстансе: живой держит файл открытым и продолжил бы
+        // писать уже в core.log.old (дескриптор следует за переименованием).
+        if (!await LxdIsStartedAsync()) RotateCoreLogIfNeeded();
         var logOffset = CoreLogLength();
         configJson = WithLxdLogOutput(configJson);
 
@@ -1337,6 +1342,22 @@ public sealed partial class CoreService : IDisposable
     }
 
     /// <summary>Текущая длина core.log: стартовый отсчёт хвоста, чтобы не читать старое содержимое.</summary>
+    private const long CoreLogMaxBytes = 20L * 1024 * 1024;
+
+    /// <summary>В lxd-режиме core.log пишет само ядро и растёт без ограничений (демон живёт неделями):
+    /// при старте инстанса файл больше 20 МБ уходит в core.log.old (прежний .old затирается).
+    /// Хвост StartLxdLogTail пересоздание файла обрабатывает сам («файл пересоздан — с нуля»).</summary>
+    private static void RotateCoreLogIfNeeded()
+    {
+        try
+        {
+            var path = Path.Combine(AppPaths.LogsDir, "core.log");
+            if (!File.Exists(path) || new FileInfo(path).Length <= CoreLogMaxBytes) return;
+            File.Move(path, path + ".old", true);
+        }
+        catch { /* файл занят или нет прав — попробуем при следующем старте */ }
+    }
+
     private static long CoreLogLength()
     {
         try

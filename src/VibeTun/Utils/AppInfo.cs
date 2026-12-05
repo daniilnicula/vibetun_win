@@ -15,7 +15,7 @@ public static class AppInfo
     public const string BuildStamp = "panels-timeout";
 
     /// <summary>Тег релиза на GitHub (daniilnicula/vibetun_win), которому соответствует эта сборка по умолчанию.</summary>
-    public const string DefaultReleaseTag = "06.12.2026fx";
+    public const string DefaultReleaseTag = "06.12.2026_beta";
 
     public static string ReleaseTag
     {

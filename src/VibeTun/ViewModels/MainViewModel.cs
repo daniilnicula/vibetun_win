@@ -54,6 +54,7 @@ public sealed class MainViewModel : ObservableObject
         Latency = new LatencyService(Core);
         Tray = new TrayService();
         Logs = new LogFeed(App.Settings.Current.LogLimit);
+        _logWriter = new AsyncLogWriter(Path.Combine(AppPaths.LogsDir, "app.log"), LogFileLimitBytes);
         App.Settings.Changed += () => Logs.MaxLines = App.Settings.Current.LogLimit;
 
         Profiles = new ProfilesViewModel(ProfileStore, Latency, _dialogs, Logs);
@@ -1566,7 +1567,7 @@ public sealed class MainViewModel : ObservableObject
         base.RefreshLanguage();
     }
 
-    private readonly object _logFileGate = new();
+    private readonly AsyncLogWriter _logWriter;
 
     /// <summary>Предел файла журнала: столько на диске держать бессмысленно, а место он ест.</summary>
     private const long LogFileLimitBytes = 4 * 1024 * 1024;
@@ -1574,17 +1575,9 @@ public sealed class MainViewModel : ObservableObject
     private void AppendLog(string line)
     {
         Logs.Add(LogFormat.Shorten(line));   // only the on-screen copy is shortened/limited
-        try
-        {
-            var path = Path.Combine(AppPaths.LogsDir, "app.log");
-            lock (_logFileGate)
-            {
-                // журнал на диске ограничен: без этого фон из повторов забивал место и тормозил записью
-                if (File.Exists(path) && new FileInfo(path).Length > LogFileLimitBytes) File.Delete(path);
-                File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}{Environment.NewLine}");
-            }
-        }
-        catch { /* ignore */ }
+        // Диск — не здесь: этот метод зовётся и из потока чтения stdout ядра, медленная запись
+        // останавливала само ядро (забитый пайп). Писатель допишет пачкой раз в 300 мс.
+        _logWriter.Enqueue(line);
     }
 
     /// <summary>Вызывается при завершении сеанса Windows (выключение/выход из системы).</summary>
@@ -1601,6 +1594,8 @@ public sealed class MainViewModel : ObservableObject
             App.Settings.SaveNow();
         }
         catch { /* ignore */ }
+
+        _logWriter.Shutdown();   // выключение ПК: писатель может не успеть — дописываем журнал здесь
     }
 
     public async Task ShutdownAsync()
@@ -1650,5 +1645,8 @@ public sealed class MainViewModel : ObservableObject
         Routing.Persist();
 
         Tray.Dispose();
+
+        // последним: дописываем хвост журнала (строки выше про остановку ядра) и гасим писателя
+        _logWriter.Shutdown();
     }
 }
