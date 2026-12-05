@@ -151,6 +151,9 @@ public static class CoreInstaller
 
         progress?.Report(L.T("S0290"));
 
+        // вшитая копия тоже заменяет sing-box*.exe — сначала гасим lxd-демон (см. ниже)
+        await StopLxdBeforeReplaceAsync(core);
+
         // перезаписываем поверх, чтобы гарантированно восстановить рабочую копию
         var target = TargetFor(flavor);
         try { if (File.Exists(target)) File.Delete(target); } catch { /* ignore */ }
@@ -263,8 +266,11 @@ public static class CoreInstaller
                 else if (name.Contains("extended", StringComparison.OrdinalIgnoreCase)) target = AppPaths.CoreExtendedBinary;
             }
 
+            // lxd-демон живёт после «Отключить» и держит sing-box*.exe занятым — гасим его до замены
+            await StopLxdBeforeReplaceAsync(core);
+
             try { if (File.Exists(target)) File.Delete(target); } catch { /* ignore */ }
-            File.Copy(exe, target, true);
+            await CopyWithRetryAsync(exe, target);
 
             // Рядом с sing-box.exe в архиве лежит libcronet.dll (сборки «naive»): без него ядро
             // теряет часть функций, поэтому переносим все соседние файлы в каталог ядра.
@@ -289,10 +295,40 @@ public static class CoreInstaller
     public static async Task<CoreInfo?> InstallFromExeAsync(CoreService core, string exePath)
     {
         AppPaths.EnsureCreated();
-        File.Copy(exePath, AppPaths.CoreBinary, true);
+        await StopLxdBeforeReplaceAsync(core);
+        await CopyWithRetryAsync(exePath, AppPaths.CoreBinary);
         CoreSourceStore.Record(AppPaths.CoreBinary,
             new CoreSourceInfo { Kind = CoreSourceInfo.KindFile, Asset = Path.GetFileName(exePath) });
         return await core.DetectAsync(AppPaths.CoreBinary);
+    }
+
+    /// <summary>
+    /// lxd-демон продолжает работать после «Отключить» (и переживает падение приложения), поэтому
+    /// sing-box*.exe остаётся занятым: Windows не даёт заменить exe работающего процесса. Гасим
+    /// демон тем же путём, что при выходе приложения (инстанс останавливается, демон убивается,
+    /// включая усыновлённого по state-dir). Следующий старт поднимет демон уже из нового файла.
+    /// </summary>
+    private static async Task StopLxdBeforeReplaceAsync(CoreService core)
+    {
+        try { await core.ShutdownLxdAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch { /* демона могло не быть — установке это не мешает */ }
+    }
+
+    /// <summary>Замена exe с короткими повторами: после Kill файл освобождается не мгновенно.</summary>
+    private static async Task CopyWithRetryAsync(string source, string target)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Copy(source, target, true);
+                return;
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                await Task.Delay(400);
+            }
+        }
     }
 
     private static void CopySiblings(string sourceExe, string targetExe)
